@@ -1,6 +1,8 @@
 """Drive the Tk review window through the normal Start processing path."""
 
+import os
 import shutil
+import sys
 import subprocess
 import tempfile
 import time
@@ -13,6 +15,7 @@ from unittest.mock import patch
 from PIL import Image
 
 from src.gui import Apples2DroidsApp
+from src.processor import copy_unchanged
 
 
 class TestReview(unittest.TestCase):
@@ -55,8 +58,13 @@ class TestReview(unittest.TestCase):
             for index in range(len(scores)):
                 Image.new("RGB", (96, 160), "orange").save(source / f"IMG_{index}.jpg")
                 shutil.copy(clip, source / f"IMG_{index}.mov")
+            shutil.copy(clip, source / "unpaired.mov")
+            output = Path(directory) / "output"
+            for index, name in enumerate(("IMG_7.jpg", "IMG_7.mov", "unpaired.mov")):
+                timestamp = 1_400_000_000_000_000_000 + index * 1_000_000_000
+                os.utime(source / name, ns=(timestamp, timestamp))
             self.app.source_dir.set(str(source))
-            self.app.dest_dir.set(str(Path(directory) / "output"))
+            self.app.dest_dir.set(str(output))
             self.app.use_jpg.set(True)
 
             def candidates_score(still, *_):
@@ -65,7 +73,7 @@ class TestReview(unittest.TestCase):
             with (patch("src.gui.load_verifier_model", return_value=True),
                   patch("src.gui.verify_pair", side_effect=candidates_score) as score,
                   patch("src.gui.process_live_pair", return_value=True) as merge,
-                  patch("src.gui.copy_unchanged", return_value=True) as copy):
+                  patch("src.gui.copy_unchanged", wraps=copy_unchanged) as copy):
                 self.app.btn_start.invoke()
                 dialog = self.wait_until(
                     lambda: next((widget for widget in self.root.winfo_children()
@@ -100,8 +108,15 @@ class TestReview(unittest.TestCase):
                 self.wait_until(lambda: not self.app.is_running)
                 self.assertEqual({call.args[0].stem for call in merge.call_args_list},
                                  {f"IMG_{index}" for index in range(1, 7)})
-                self.assertEqual({call.args[0].name for call in copy.call_args_list},
-                                 {"IMG_0.jpg", "IMG_0.mov", "IMG_8.jpg", "IMG_8.mov"})
+                copied = {"IMG_0.jpg", "IMG_0.mov", "IMG_7.jpg", "IMG_7.mov",
+                          "IMG_8.jpg", "IMG_8.mov", "unpaired.mov"}
+                self.assertEqual({path.name for path in output.iterdir()}, copied)
+                for name in copied:
+                    original, result = source / name, output / name
+                    self.assertEqual(original.read_bytes(), result.read_bytes(), name)
+                    self.assertEqual(original.stat().st_mtime_ns, result.stat().st_mtime_ns, name)
+                    if sys.platform == "darwin":
+                        self.assertEqual(original.stat().st_birthtime_ns, result.stat().st_birthtime_ns, name)
 
     @unittest.skipUnless(all(shutil.which(name) for name in ("exiftool", "ffmpeg", "ffprobe")),
                          "The application checks that media tools are available")

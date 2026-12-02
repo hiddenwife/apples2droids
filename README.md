@@ -112,7 +112,7 @@ as the training data. No retraining is required.
 | --- | --- |
 | Above 70% | Queues the pair for merging. |
 | 40% through 70% | Opens the pair for review when **Review ambiguous pairs** is checked. Otherwise copies the original still and video separately. |
-| Below 40% | Excludes both files from the output and logs the pair and score. The source files stay in place. |
+| Below 40% | Copies the original still and video separately, preserving each file’s own dates. |
 | Unverified | Logs the error and copies the two files separately. |
 
 The review window shows the ambiguous pairs in pages, with a still and looping video preview

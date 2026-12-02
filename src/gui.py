@@ -328,14 +328,16 @@ class Apples2DroidsApp:
 
                 approved = []
                 review = []
-                ambiguous = rejected = unverified = 0
+                ambiguous = mismatched = unverified = 0
                 for pair, score in scores.items():
                     if score is None:
                         unverified += 1
                         singles.extend(pair)
                     elif score < 0.40:
-                        rejected += 1
-                        logger(f"Excluded {pair[0]} + {pair[1].name} ({score:.2%} match). Originals kept.")
+                        mismatched += 1
+                        singles.extend(pair)
+                        logger(f"Low match score ({score:.2%}). Queued both files for copying: "
+                               f"{pair[0]} and {pair[1].name}.")
                     elif score > 0.70:
                         approved.append(pair)
                     else:
@@ -346,8 +348,8 @@ class Apples2DroidsApp:
                             singles.extend(pair)
                 if pairs:
                     logger(f"Scored {len(approved)} matches, {ambiguous} ambiguous, "
-                           f"{rejected} excluded, and {unverified} unverified. "
-                           "Unverified pairs will be copied separately.")
+                           f"{mismatched} mismatched, and {unverified} unverified. "
+                           "Both originals from each mismatched or unverified pair will be copied separately.")
 
                 if review:
                     logger(f"Review {len(review)} pairs before processing starts.")
