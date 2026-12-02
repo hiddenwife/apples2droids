@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 from src import models, verifier
 from src.processor import copy_unchanged, preserve_file_times, process_live_pair
@@ -132,13 +132,37 @@ class TestMedia(unittest.TestCase):
         self.assertIsNotNone(verifier.verifier_worker, self.logs)
         array = np.zeros((160, 160, 3), dtype=np.float32)
         self.assertEqual(models.inference_worker.predict(array, array).shape, (4,))
-        frames = verifier.sample_video_frames(self.clip, (0.25, 0.5, 0.75), (224, 224))
-        self.assertEqual(frames.shape, (3, 224, 224, 3))
+        frames = verifier.sample_video_frames(self.clip, 7, (224, 224))
+        self.assertEqual(frames.shape, (7, 224, 224, 3))
         self.assertEqual(frames.dtype, np.uint8)
         self.assertGreater(np.count_nonzero(frames[0] != frames[1]), 0)
-        status, confidence = verifier.verify_pair(self.still, self.clip, self.logs.append)
-        self.assertIn(status, {"match", "mismatch", "uncertain"}, self.logs)
+        confidence = verifier.verify_pair(self.still, self.clip, self.logs.append)
+        self.assertIsNotNone(confidence, self.logs)
         self.assertTrue(0 <= confidence <= 1)
+
+    def test_verifier_scores_a_matching_still_and_portrait_clip(self):
+        still = self.source / "matching still.jpg"
+        clip = self.source / "portrait clip.mov"
+        wrong = self.source / "different.jpg"
+        with Image.open(models.MODEL_ROOT / "docs/logo.jpeg") as image:
+            portrait = ImageOps.fit(image.convert("RGB"), (240, 320))
+        portrait.save(still)
+        ImageOps.invert(portrait).save(wrong)
+        command("ffmpeg", "-v", "error", "-loop", "1", "-i", still, "-t", "1",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-threads", "1", clip)
+
+        self.assertTrue(verifier.load_verifier_model(self.logs.append), self.logs)
+        valid_score = verifier.verify_pair(still, clip, self.logs.append)
+        mismatch_score = verifier.verify_pair(wrong, clip, self.logs.append)
+        self.assertIsNotNone(valid_score, self.logs)
+        self.assertIsNotNone(mismatch_score, self.logs)
+        self.assertGreater(valid_score, 0.70, self.logs)
+        self.assertGreater(valid_score, mismatch_score, self.logs)
+
+        frames = verifier.sample_video_frames(clip, 8, (200, 112), letterbox=True)
+        self.assertEqual(frames.shape, (8, 112, 200, 3))
+        self.assertGreater(np.count_nonzero(frames[:, :, 85:115]), 0)
+        self.assertFalse(np.any(frames[:, :, :25]))
 
     def test_numba_rotation_matches_numpy(self):
         rgb = np.random.default_rng(5).integers(0, 256, (16, 16, 3), dtype=np.uint8)

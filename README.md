@@ -104,31 +104,23 @@ pixel-comparison fallback. Rotation happens before metadata and the video are at
 
 This machine learning algorithm scans both the image and the video which are identified as a Live Photo combo, and confirms if the matching is correct. This is primarily for those who believe their file names are inaccurate. For example, unrelated images + videos having the same name.
 
-#### Info
+The saved verifier scores every candidate before the app starts reviewing, copying, or merging.
+It samples up to seven frames across each clip and prepares color thumbnails in the same format
+as the training data. No retraining is required.
 
-- This can be toggled on/off. By default, this is toggled off.
-- Keep this toggled on if you do not want any accidental merges of random files, and are concerned this could happen.
-  - All my personal photos were from standard ICloud export, but this AI detected file naming issues with my photos (which were correct and I hadn't realised, and saved them from being combined).
-  - Therefore, there is no harm keeping this on even in standard photo downloading cases (the photo naming problems could have arised through using multiple device, or other ways).
+| Match score | What the app does |
+| --- | --- |
+| Above 70% | Queues the pair for merging. |
+| 40% through 70% | Opens the pair for review when **Review ambiguous pairs** is checked. Otherwise copies the original still and video separately. |
+| Below 40% | Excludes both files from the output and logs the pair and score. The source files stay in place. |
+| Unverified | Logs the error and copies the two files separately. |
 
-#### Training Process
+The review window shows the ambiguous pairs in pages, with a still and looping video preview
+on each row. Every merge checkbox starts checked. Uncheck the pairs to keep separate, then
+select **Apply choices**. Closing the window keeps the reviewed pairs separate.
 
-- This algorithm has been trained on 10000 real Live Photos.
-  - The video-half of the Live Photo was split into ~7 screenshots, which was then compared against the image-half of the Live Photo.
-- The AI makes a judgement given the analysis of the 7 photos as to if it was correctly identified as a Live Photo duo.
-
-#### Reviewing pairs
-
-By default one review window shows all candidate pairs in pages, with a still and sampled
-video frames on each row. Every merge checkbox starts checked. Uncheck the pairs to keep
-separate, then select **Apply choices**. Closing the window keeps the reviewed pairs separate.
-
-**Use AI Algorithm 2** adds a match score. With **Review every candidate pair before merging**
-turned off, confident matches (70% or higher) merge automatically and strong mismatches
-(below 40%) are copied separately. Choose whether to review the remaining pairs or keep them
-separate. Pairs that the model could not check follow the same setting as ambiguous pairs.
-
-The app uses the included `.keras` files.
+Once the review is complete, the app merges the approved pairs. If the model cannot load,
+the run stops before writing any media.
 
 ## Apple Format Help
 

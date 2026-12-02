@@ -4,11 +4,10 @@ Tkinter front-end for browsing input/output folders, configuring options,
 and driving the Live Photo conversion pipeline.
 """
 
-import itertools
 import os
 import queue
-import subprocess
 import shutil
+import subprocess
 import threading
 import tkinter as tk
 from concurrent.futures import ThreadPoolExecutor
@@ -19,7 +18,7 @@ from PIL import Image, ImageOps, ImageTk
 
 from src.processor import copy_unchanged, process_live_pair
 from src.utils import safe_worker_count
-from src.verifier import load_verifier_model, sample_video_frames, verify_pair
+from src.verifier import load_verifier_model, media_error, sample_video_frames, verify_pair
 
 
 class Apples2DroidsApp:
@@ -51,9 +50,7 @@ class Apples2DroidsApp:
         self.use_mov = tk.BooleanVar(value=True)
         self.use_jpg = tk.BooleanVar(value=False)
         self.use_mp4 = tk.BooleanVar(value=False)
-        self.use_ai2 = tk.BooleanVar(value=False)
-        self.ai2_auto_pass = tk.BooleanVar(value=True)
-        self.review_all = tk.BooleanVar(value=True)
+        self.review_ambiguous = tk.BooleanVar(value=True)
 
         ttk.Checkbutton(fmt, text=".heic (Standard)", variable=self.use_heic).grid(row=0, column=0, sticky="w")
         ttk.Checkbutton(fmt, text=".mov (Standard)", variable=self.use_mov).grid(row=0, column=1, sticky="w")
@@ -68,38 +65,11 @@ class Apples2DroidsApp:
         ttk.Checkbutton(fmt, text=".jpg (Legacy)", variable=self.use_jpg).grid(row=2, column=0, sticky="w")
         ttk.Checkbutton(fmt, text=".mp4 (Legacy)", variable=self.use_mp4).grid(row=2, column=1, sticky="w")
 
-        # AI options
-        ai_frame = ttk.LabelFrame(root, text="AI Options", padding=10)
-        ai_frame.pack(fill="x", padx=10, pady=(0, 5))
-
+        review = ttk.LabelFrame(root, text="Pair verification", padding=10)
+        review.pack(fill="x", padx=10, pady=(0, 5))
         ttk.Checkbutton(
-            ai_frame,
-            text="Use AI Algorithm 2 (verify image+video match)",
-            variable=self.use_ai2,
-            command=self._update_review_options
-        ).grid(row=0, column=0, sticky="w")
-
-        self._ai2_modes_frame = ttk.Frame(ai_frame)
-        ttk.Radiobutton(
-            self._ai2_modes_frame,
-            text="Keep flagged and unverified pairs separate",
-            value=True,
-            variable=self.ai2_auto_pass
+            review, text="Review ambiguous pairs (40–70%)", variable=self.review_ambiguous,
         ).pack(anchor="w")
-        ttk.Radiobutton(
-            self._ai2_modes_frame,
-            text="Review ambiguous and unverified pairs before merging",
-            value=False,
-            variable=self.ai2_auto_pass
-        ).pack(anchor="w")
-        self._ai2_modes_frame.grid(row=2, column=0, sticky="w", pady=(6, 0))
-        ttk.Checkbutton(
-            ai_frame,
-            text="Review every candidate pair before merging",
-            variable=self.review_all,
-            command=self._update_review_options,
-        ).grid(row=1, column=0, sticky="w")
-        self._update_review_options()
 
         self.btn_start = ttk.Button(root, text="START PROCESSING", state="disabled", command=self.start_thread)
         self.btn_start.pack(pady=10)
@@ -112,17 +82,12 @@ class Apples2DroidsApp:
 
         for variable in (self.source_dir, self.dest_dir):
             variable.trace_add("write", self.check_ready)
-        self.root.after(80, self.process_queue)
+        self.queue_poll = self.root.after(80, self.process_queue)
+        self.root.bind("<Destroy>", self._cancel_queue_poll, add="+")
 
     # =========================================================
     # GUI helpers
     # =========================================================
-
-    def _update_review_options(self):
-        if self.use_ai2.get() and not self.review_all.get():
-            self._ai2_modes_frame.grid()
-        else:
-            self._ai2_modes_frame.grid_remove()
 
     def browse_source(self):
         p = filedialog.askdirectory()
@@ -157,7 +122,11 @@ class Apples2DroidsApp:
                 messages.append(item)
         if messages:
             self.log("\n".join(messages))
-        self.root.after(80, self.process_queue)
+        self.queue_poll = self.root.after(80, self.process_queue)
+
+    def _cancel_queue_poll(self, event):
+        if event.widget is self.root:
+            self.root.after_cancel(self.queue_poll)
 
     def start_thread(self):
         if self.is_running:
@@ -172,31 +141,29 @@ class Apples2DroidsApp:
             {".jpg", ".jpeg"} if self.use_jpg.get() else set())
         vid_exts = ({".mov"} if self.use_mov.get() else set()) | (
             {".mp4"} if self.use_mp4.get() else set())
-        options = (self.use_ai2.get(), self.ai2_auto_pass.get(), self.review_all.get())
+        review_ambiguous = self.review_ambiguous.get()
         self.is_running = True
         self.check_ready()
         self.progress.start(10)
         threading.Thread(
-            target=self.run, args=(source, destination, img_exts, vid_exts, options), daemon=True
+            target=self.run, args=(source, destination, img_exts, vid_exts, review_ambiguous), daemon=True
         ).start()
 
-    @staticmethod
-    def _preview_pair(pair):
+    def _preview_pair(self, pair):
         image_path, video_path = pair
         try:
             with Image.open(image_path) as source:
                 still = ImageOps.exif_transpose(source).convert("RGB")
-                still.thumbnail((160, 92))
-        except (OSError, ValueError):
+                still.thumbnail((190, 105))
+        except (OSError, ValueError) as error:
+            self.msg_queue.put(f"Could not preview {image_path.name}: {error}")
             still = None
         try:
-            frames = sample_video_frames(video_path, (0.2, 0.5, 0.8), (112, 84), letterbox=True)
-            strip = Image.new("RGB", (len(frames) * 112, 84))
-            for index, frame in enumerate(frames):
-                strip.paste(Image.fromarray(frame), (index * 112, 0))
-        except (OSError, ValueError, subprocess.SubprocessError):
-            strip = None
-        return still, strip
+            frames = sample_video_frames(video_path, 8, (200, 112), letterbox=True)
+            return still, [Image.fromarray(frame) for frame in frames]
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            self.msg_queue.put(f"Could not preview {video_path.name}: {media_error(error)}")
+            return still, []
 
     def _review_pairs(self, candidates, finish):
         """Present every candidate in one window with bounded, asynchronous previews."""
@@ -210,9 +177,13 @@ class Apples2DroidsApp:
         preview_pool = ThreadPoolExecutor(max_workers=3)
         pending = []
         poll_id = None
+        animation_id = None
+        playing = {}
         ttk.Label(dialog, text="Uncheck Merge to keep a pair as two separate files.").pack(pady=(10, 0))
         rows = ttk.Frame(dialog, padding=10)
         rows.pack(fill="both", expand=True)
+        rows.columnconfigure(0, minsize=200)
+        rows.columnconfigure(1, minsize=210)
         footer = ttk.Frame(dialog, padding=10)
         footer.pack(fill="x")
 
@@ -223,14 +194,28 @@ class Apples2DroidsApp:
                 if not future.done():
                     continue
                 pending.remove(job)
-                images = future.result()
-                for image, label in zip(images, labels, strict=True):
-                    if image is None:
-                        label.configure(text="Preview unavailable")
-                    else:
-                        label.image = ImageTk.PhotoImage(image, master=dialog)
-                        label.configure(image=label.image, text="")
+                still, frames = future.result()
+                still_label, video_label = labels
+                if still is None:
+                    still_label.configure(text="Image preview unavailable")
+                else:
+                    still_label.image = ImageTk.PhotoImage(still, master=dialog)
+                    still_label.configure(image=still_label.image, text="")
+                if frames:
+                    images = [ImageTk.PhotoImage(frame, master=dialog) for frame in frames]
+                    video_label.configure(image=images[0], text="")
+                    playing[video_label] = (images, 0)
+                else:
+                    video_label.configure(text="Video preview unavailable")
             poll_id = dialog.after(35, poll_previews) if pending else None
+
+        def animate():
+            nonlocal animation_id
+            for label, (images, place) in playing.items():
+                place = (place + 1) % len(images)
+                label.configure(image=images[place])
+                playing[label] = (images, place)
+            animation_id = dialog.after(280, animate)
 
         def clear_previews():
             nonlocal poll_id
@@ -240,6 +225,7 @@ class Apples2DroidsApp:
             for future, _ in pending:
                 future.cancel()
             pending.clear()
+            playing.clear()
 
         def show_page(change=0):
             nonlocal page
@@ -255,17 +241,16 @@ class Apples2DroidsApp:
 
             for row, index in enumerate(range(first, stop)):
                 pair, confidence = candidates[index]
-                still = ttk.Label(rows, text="Loading still…", anchor="center", width=23)
-                video = ttk.Label(rows, text="Loading video frames…", anchor="center", width=46)
+                still = ttk.Label(rows, text="Loading still…", anchor="center")
+                video = ttk.Label(rows, text="Loading video…", anchor="center")
                 still.grid(row=2 * row, column=0, padx=5, sticky="nsew")
                 video.grid(row=2 * row, column=1, padx=5, sticky="nsew")
-                rows.rowconfigure(2 * row, minsize=94)
+                rows.rowconfigure(2 * row, minsize=113)
                 ttk.Label(rows, text=pair[0].name, wraplength=165).grid(row=2 * row + 1, column=0)
                 ttk.Label(rows, text=pair[1].name, wraplength=330).grid(row=2 * row + 1, column=1)
                 ttk.Checkbutton(rows, text="Merge", variable=selections[index]).grid(
                     row=2 * row, column=2, padx=8)
-                if confidence is not None:
-                    ttk.Label(rows, text=f"AI match {confidence:.0%}").grid(row=2 * row + 1, column=2)
+                ttk.Label(rows, text=f"AI match {confidence:.1%}").grid(row=2 * row + 1, column=2)
                 pending.append((preview_pool.submit(self._preview_pair, pair), (still, video)))
             for row in range(stop - first, page_size):
                 rows.rowconfigure(2 * row, minsize=0)
@@ -274,6 +259,7 @@ class Apples2DroidsApp:
         def close(apply_choices):
             choices = [selection.get() for selection in selections] if apply_choices else [False] * len(candidates)
             clear_previews()
+            dialog.after_cancel(animation_id)
             preview_pool.shutdown(wait=False, cancel_futures=True)
             dialog.destroy()
             finish(choices)
@@ -289,6 +275,7 @@ class Apples2DroidsApp:
             side="right", padx=8)
         dialog.protocol("WM_DELETE_WINDOW", lambda: close(False))
         show_page()
+        animate()
 
     @staticmethod
     def _scan(source, img_exts, vid_exts):
@@ -313,9 +300,8 @@ class Apples2DroidsApp:
                 singles.extend(videos)
         return pairs, singles
 
-    def run(self, source, destination, img_exts, vid_exts, options):
+    def run(self, source, destination, img_exts, vid_exts, review_ambiguous):
         logger = self.msg_queue.put
-        use_ai2, auto_pass, review_all = options
         try:
             logger(f"Scanning {source}…")
             pairs, singles = self._scan(source, img_exts, vid_exts)
@@ -326,27 +312,42 @@ class Apples2DroidsApp:
             destination.mkdir(parents=True, exist_ok=True)
             workers = safe_worker_count(min(8, max(1, (os.cpu_count() or 1) - 1)))
             with ThreadPoolExecutor(max_workers=workers) as executor:
-                approved = []
-                review = []
-                if use_ai2 and pairs:
-                    logger(f"Checking {len(pairs)} pairs with the AI verifier…")
-                    load_verifier_model(logger)
+                scores = {}
+                if pairs:
+                    logger(f"Scoring all {len(pairs)} pairs before review or merging…")
+                    if not load_verifier_model(logger):
+                        raise RuntimeError("Pair verifier could not start. No media was written.")
 
-                    def classify(pair):
+                    def score_pair(pair):
                         return verify_pair(*pair, logger)
 
-                    statuses = executor.map(classify, pairs)
-                else:
-                    statuses = itertools.repeat(("match", None), len(pairs))
+                    for pair, score in zip(pairs, executor.map(score_pair, pairs), strict=True):
+                        scores[pair] = score
+                        if len(scores) % 50 == 0:
+                            logger(f"Scored {len(scores)} of {len(pairs)} pairs.")
 
-                for pair, (status, confidence) in zip(pairs, statuses, strict=True):
-                    unverified = status == "verifier_unavailable"
-                    if review_all or (not auto_pass and (status == "uncertain" or unverified)):
-                        review.append((pair, None if unverified else confidence))
-                    elif status == "match":
+                approved = []
+                review = []
+                ambiguous = rejected = unverified = 0
+                for pair, score in scores.items():
+                    if score is None:
+                        unverified += 1
+                        singles.extend(pair)
+                    elif score < 0.40:
+                        rejected += 1
+                        logger(f"Excluded {pair[0]} + {pair[1].name} ({score:.2%} match). Originals kept.")
+                    elif score > 0.70:
                         approved.append(pair)
                     else:
-                        singles.extend(pair)
+                        ambiguous += 1
+                        if review_ambiguous:
+                            review.append((pair, score))
+                        else:
+                            singles.extend(pair)
+                if pairs:
+                    logger(f"Scored {len(approved)} matches, {ambiguous} ambiguous, "
+                           f"{rejected} excluded, and {unverified} unverified. "
+                           "Unverified pairs will be copied separately.")
 
                 if review:
                     logger(f"Review {len(review)} pairs before processing starts.")
