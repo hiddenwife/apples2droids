@@ -1,6 +1,7 @@
 """Drive the Tk review window through the normal Start processing path."""
 
 import shutil
+import subprocess
 import tempfile
 import time
 import tkinter as tk
@@ -8,6 +9,8 @@ import unittest
 from pathlib import Path
 from tkinter import ttk
 from unittest.mock import patch
+
+from PIL import Image
 
 from src.gui import Apples2DroidsApp
 
@@ -39,16 +42,28 @@ class TestReview(unittest.TestCase):
 
     @unittest.skipUnless(all(shutil.which(name) for name in ("exiftool", "ffmpeg", "ffprobe")),
                          "The application checks for media tools before opening review")
-    def test_choices_persist_across_pages_and_processing_waits_for_apply(self):
+    def test_review_waits_for_all_scores_and_displays_video(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "source"
             source.mkdir()
-            for index in range(6):
-                for extension in ("heic", "mov"):
-                    (source / f"IMG_{index}.{extension}").touch()
+            scores = [0.40, 0.70, 0.65, 0.45, 0.55, 0.60, 0.71, 0.39, None]
+            clip = Path(directory) / "portrait.mov"
+            subprocess.run([
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=96x160:rate=12",
+                "-t", "1", "-c:v", "libx264", "-threads", "1", clip,
+            ], check=True, capture_output=True)
+            for index in range(len(scores)):
+                Image.new("RGB", (96, 160), "orange").save(source / f"IMG_{index}.jpg")
+                shutil.copy(clip, source / f"IMG_{index}.mov")
             self.app.source_dir.set(str(source))
             self.app.dest_dir.set(str(Path(directory) / "output"))
-            with (patch.object(self.app, "_preview_pair", return_value=(None, None)),
+            self.app.use_jpg.set(True)
+
+            def candidates_score(still, *_):
+                return scores[int(still.stem.split("_")[-1])]
+
+            with (patch("src.gui.load_verifier_model", return_value=True),
+                  patch("src.gui.verify_pair", side_effect=candidates_score) as score,
                   patch("src.gui.process_live_pair", return_value=True) as merge,
                   patch("src.gui.copy_unchanged", return_value=True) as copy):
                 self.app.btn_start.invoke()
@@ -56,6 +71,7 @@ class TestReview(unittest.TestCase):
                     lambda: next((widget for widget in self.root.winfo_children()
                                   if isinstance(widget, tk.Toplevel)), None)
                 )
+                self.assertEqual(score.call_count, len(scores))
 
                 def button(text):
                     return next(widget for widget in self.widgets(dialog)
@@ -65,6 +81,14 @@ class TestReview(unittest.TestCase):
                     return next(widget for widget in self.widgets(dialog)
                                 if isinstance(widget, ttk.Checkbutton))
 
+                def video_label():
+                    return next((widget for widget in self.widgets(dialog)
+                                 if isinstance(widget, ttk.Label) and widget.cget("image")
+                                 and widget.winfo_reqwidth() >= 200), None)
+
+                preview = self.wait_until(video_label)
+                frame = preview.cget("image")
+                self.wait_until(lambda: preview.cget("image") != frame)
                 self.assertTrue(first_checkbox().instate(["selected"]))
                 first_checkbox().invoke()
                 button("Next").invoke()
@@ -74,6 +98,30 @@ class TestReview(unittest.TestCase):
                 copy.assert_not_called()
                 button("Apply choices").invoke()
                 self.wait_until(lambda: not self.app.is_running)
-                self.assertEqual(merge.call_count, 5)
+                self.assertEqual({call.args[0].stem for call in merge.call_args_list},
+                                 {f"IMG_{index}" for index in range(1, 7)})
                 self.assertEqual({call.args[0].name for call in copy.call_args_list},
-                                 {"IMG_0.heic", "IMG_0.mov"})
+                                 {"IMG_0.jpg", "IMG_0.mov", "IMG_8.jpg", "IMG_8.mov"})
+
+    @unittest.skipUnless(all(shutil.which(name) for name in ("exiftool", "ffmpeg", "ffprobe")),
+                         "The application checks that media tools are available")
+    def test_skipping_ambiguous_review_copies_those_pairs_separately(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source"
+            source.mkdir()
+            for extension in ("heic", "mov"):
+                (source / f"pair.{extension}").touch()
+            self.app.source_dir.set(str(source))
+            self.app.dest_dir.set(str(Path(directory) / "output"))
+            self.app.review_ambiguous.set(False)
+            with (patch("src.gui.load_verifier_model", return_value=True),
+                  patch("src.gui.verify_pair", return_value=0.66),
+                  patch.object(self.app, "_review_pairs") as review,
+                  patch("src.gui.process_live_pair", return_value=True) as merge,
+                  patch("src.gui.copy_unchanged", return_value=True) as copy):
+                self.app.btn_start.invoke()
+                self.wait_until(lambda: not self.app.is_running)
+                review.assert_not_called()
+                merge.assert_not_called()
+                self.assertEqual({call.args[0].name for call in copy.call_args_list},
+                                 {"pair.heic", "pair.mov"})
