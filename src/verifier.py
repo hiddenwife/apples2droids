@@ -1,153 +1,84 @@
-"""
-AI Algorithm 2: Live Photo pair verification model.
-Confirms that an image + video pair are genuinely a matching Live Photo duo.
-"""
+"""Sample clip frames in memory and verify pairs with the trained model."""
 
-import os
+import math
 import subprocess
-import tempfile
 
-VERIFIER_MODEL_PATH = "ML_algorithm_2/live_photo_verifier_model.keras"
+import numpy as np
+from PIL import Image
+
+from ML_algorithm_2 import custom_layers  # Registers the serialized Keras layers.
+from src.models import InferenceWorker, MODEL_ROOT, load_pixels, normalize_pixels, tf
+
+VERIFIER_MODEL_PATH = MODEL_ROOT / "ML_algorithm_2/live_photo_verifier_model.keras"
 VERIFIER_IMG_SIZE = (224, 224)
-VERIFIER_SAMPLE_POS = [0.25, 0.5, 0.75]
-
-verifier_model = None
-
-try:
-    import numpy as np
-    from tensorflow.keras.preprocessing.image import load_img, img_to_array
-    HAS_TF_VERIFIER = True
-except ImportError:
-    HAS_TF_VERIFIER = False
+VERIFIER_SAMPLE_POSITIONS = (0.25, 0.5, 0.75)
+verifier_worker = None
+expected_frames = len(VERIFIER_SAMPLE_POSITIONS)
 
 
-def get_video_duration(path: str):
-    try:
-        out = subprocess.check_output([
-            "ffprobe", "-v", "error",
-            "-show_entries", "format=duration",
-            "-of", "default=noprint_wrappers=1:nokey=1", str(path)
-        ], stderr=subprocess.DEVNULL)
-        return float(out.decode().strip())
-    except Exception:
-        return None
-
-
-def sample_video_frames(video_path: str, positions, needed_count: int):
-    """Extract frames from video at relative positions (0.0–1.0). Returns list of file paths."""
-    dur = get_video_duration(video_path)
-    if dur is None:
-        return []
-
-    tmp_files = []
-    for p in positions:
-        t = max(0.1, min(dur - 0.1, dur * float(p)))
-        tfp = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
-        tfp.close()
-        cmd = [
-            "ffmpeg", "-y",
-            "-ss", str(t),
-            "-i", str(video_path),
-            "-frames:v", "1",
-            "-q:v", "2",
-            tfp.name
-        ]
-        try:
-            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-            tmp_files.append(tfp.name)
-        except Exception:
-            try:
-                os.unlink(tfp.name)
-            except Exception:
-                pass
-
-    # Pad to needed_count by duplicating nearest frames
-    if tmp_files and len(tmp_files) < needed_count:
-        i = 0
-        while len(tmp_files) < needed_count:
-            tmp_files.append(tmp_files[i % len(tmp_files)])
-            i += 1
-
-    return tmp_files
+def sample_video_frames(path, positions, size, *, letterbox=False):
+    """Decode a clip once and return uint8 RGB frames in display order."""
+    duration = float(subprocess.check_output([
+        "ffprobe", "-v", "error", "-show_entries", "format=duration",
+        "-of", "default=noprint_wrappers=1:nokey=1", path,
+    ], stderr=subprocess.PIPE))
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("Video duration is unavailable")
+    targets = [min(max(duration * position, 0.1), max(0, duration - 0.1))
+               for position in positions]
+    select = "+".join(
+        f"gte(t,{time:.6f})*(isnan(prev_selected_t)+lt(prev_selected_t,{time:.6f}))"
+        for time in targets
+    )
+    width, height = size
+    scale = f"scale={width}:{height}:flags=neighbor"
+    if letterbox:
+        scale = (
+            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2"
+        )
+    raw = subprocess.check_output([
+        "ffmpeg", "-nostdin", "-v", "error", "-threads", "1", "-i", path,
+        "-map", "0:v:0", "-filter_threads", "1", "-vf",
+        f"setpts=PTS-STARTPTS,select='{select}',{scale},format=rgb24",
+        "-frames:v", str(len(positions)), "-vsync", "0",
+        "-threads", "1", "-f", "rawvideo", "pipe:1",
+    ], stderr=subprocess.PIPE)
+    if not raw:
+        raise ValueError("No video frames could be sampled")
+    return np.frombuffer(raw, dtype=np.uint8).reshape(-1, height, width, 3)
 
 
 def load_verifier_model(logger):
-    global verifier_model
-    if verifier_model is not None:
+    global verifier_worker, expected_frames
+    if verifier_worker is not None:
         return
     try:
-        if not HAS_TF_VERIFIER:
-            logger("Verifier: TensorFlow not available, verifier skipped.")
-            return
-        if not os.path.exists(VERIFIER_MODEL_PATH):
-            logger(f"Verifier model '{VERIFIER_MODEL_PATH}' not found. Skipping AI-algo-2.")
-            return
-        import tensorflow as tf
-        logger("Loading verifier model (AI algorithm 2)...")
-        verifier_model = tf.keras.models.load_model(VERIFIER_MODEL_PATH)
-        logger("Verifier model ready.")
-    except Exception as e:
-        logger(f"Failed to load verifier model: {e}")
+        model = tf.keras.models.load_model(VERIFIER_MODEL_PATH, compile=False)
+        expected_frames = int(model.inputs[1].shape[1])
+        verifier_worker = InferenceWorker(model, max_batch=4)
+        logger("Pair verifier ready.")
+    except Exception as error:
+        logger(f"Pair verifier unavailable: {error}")
 
 
-def verify_pair(still_path: str, video_path: str, logger, sample_positions=VERIFIER_SAMPLE_POS):
-    """
-    Return (status, confidence) tuple where:
-    - status: "match" (prob >= 0.70), "uncertain" (0.40 <= prob < 0.70), or "mismatch" (prob < 0.40)
-    - confidence: 0.0–1.0 probability
-    """
-    global verifier_model
-    if verifier_model is None:
-        return ("verifier_unavailable", 0.0)
-
+def verify_pair(still_path, video_path, logger):
+    if verifier_worker is None:
+        return "verifier_unavailable", 0.0
     try:
-        # Determine model's expected frame count
-        try:
-            frames_input_shape = verifier_model.input[1].shape
-            expected_frames = int(frames_input_shape[1]) if frames_input_shape[1] is not None else len(sample_positions)
-        except Exception:
-            expected_frames = len(sample_positions)
-
-        tmp_frames = sample_video_frames(video_path, sample_positions, expected_frames)
-        if not tmp_frames:
-            logger("Verifier: could not sample frames from video; assuming match.")
-            return ("match", 1.0)
-
-        # Load still image
-        still = load_img(still_path, target_size=VERIFIER_IMG_SIZE)
-        still = img_to_array(still) / 255.0
-        still = np.expand_dims(still, axis=0)
-
-        frame_imgs = []
-        for f in tmp_frames[:expected_frames]:
-            img = load_img(f, target_size=VERIFIER_IMG_SIZE)
-            img = img_to_array(img) / 255.0
-            frame_imgs.append(img)
-
-        # Pad if needed
-        while len(frame_imgs) < expected_frames:
-            frame_imgs.append(frame_imgs[-1])
-
-        frames_arr = np.expand_dims(np.stack(frame_imgs, axis=0), axis=0)
-
-        preds = verifier_model.predict([still, frames_arr], verbose=0)
-        prob = float(preds.reshape(-1)[0])
-
-        # Cleanup temporary frame files
-        for f in set(tmp_frames):
-            try:
-                os.unlink(f)
-            except Exception:
-                pass
-
-        if prob >= 0.70:
-            status = "match"
-        elif prob < 0.40:
-            status = "mismatch"
-        else:
-            status = "uncertain"
-
-        return (status, prob)
-    except Exception as e:
-        logger(f"Verifier error: {e} — allowing pair by default")
-        return ("match", 1.0)
+        still = load_pixels(still_path, VERIFIER_IMG_SIZE, Image.Resampling.NEAREST)
+        frames = sample_video_frames(video_path, VERIFIER_SAMPLE_POSITIONS, VERIFIER_IMG_SIZE)
+        if len(frames) != expected_frames:
+            # Preserve the trained verifier's runtime convention of cycling the samples.
+            frames = frames[np.arange(expected_frames) % len(frames)]
+        probability = float(verifier_worker.predict(still, normalize_pixels(frames)).item())
+        if not math.isfinite(probability):
+            raise ValueError("Invalid prediction")
+        if probability >= 0.70:
+            return "match", probability
+        if probability < 0.40:
+            return "mismatch", probability
+        return "uncertain", probability
+    except Exception as error:
+        logger(f"Could not verify {still_path.name}: {error}")
+        return "verifier_unavailable", 0.0

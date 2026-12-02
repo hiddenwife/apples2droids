@@ -16,7 +16,6 @@ See README.md for full documentation.
 import tkinter as tk
 from multiprocessing import freeze_support
 
-from ML_algorithm_2.custom_layers import AbsDiff, ReduceMin, ReduceMean  # noqa: F401 – registers custom layers
 from src.gui import Apples2DroidsApp
 
 if __name__ == "__main__":

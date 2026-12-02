@@ -57,12 +57,19 @@ chmod +x apples2droids.py
 ./apples2droids.py
 ```
 
-### MacOS:
+### macOS
+
+With Homebrew and an existing virtual environment named `pyvenv`:
 
 ```bash
-chmod +x apples2droids.py
-./apples2droids.py
+brew install ffmpeg exiftool
+source pyvenv/bin/activate
+python -m pip install -r requirements.txt
+python apples2droids.py
 ```
+
+Python 3.12 or later exposes macOS creation times at full filesystem precision.
+Check that your Python installation includes Tkinter with `python -m tkinter`.
 
 
 # Overview and Usage
@@ -70,53 +77,28 @@ chmod +x apples2droids.py
 ### GUI
 The code launches a lightweight front-end `tkinter` GUI to choose the input and output folders, and to execute the code.
 
-**NOTE**: Make sure your output folder is empty, as it will overwrite files of the same name.
-
-**NOTE**: The input folder is treated as read-only, so your original files are not intentionally modified.  
-However, **always keep a backup**. If there's a system crash during processing, file corruption is still possible.
+Choose an output folder outside the source tree. If an output filename already exists, the
+app adds a numeric suffix. Candidate pairing uses a matching stem within the same folder.
+If there are multiple possible stills or videos for that stem, the files are copied separately.
 
 ### Metadata and other images
 
-The metadata of the new Motion Photos are copied directly from their respective static image's metadata (the .HEIC or .jpg). The metadata from the video half of the Live Photo is disgarded.
-
-All other non-Live images and videos are left unchanged with their original metadata preserved, and are added to the output folder.
+- Unchanged files are byte-for-byte copies, including embedded metadata. On macOS the app
+  also copies extended attributes and resource forks.
+- Motion Photos inherit the still's writable EXIF, IPTC, and XMP metadata, including its capture
+  date, subseconds, and time-zone offset when present. The embedded MP4 keeps the video's
+  creation timestamp when available. The app remuxes H.264 video and AAC audio when possible
+  and converts other codecs as needed.
+- On macOS both copies and Motion Photos preserve Finder **Date Created**. A Motion Photo uses
+  the still's file creation date. The app verifies that date on the destination volume and
+  reports a failure if the volume cannot retain it. On Linux and Windows the app preserves file
+  access and modification times along with embedded capture metadata.
 
 ## AI algorithm 1
 
-apples2droids uses a **TensorFlow-powered machine learning model** to correct image orientation. This is necessary because relying on metadata alone was found to be inconsistent and unreliable.
-
-#### Why inconistent and inaccurate?
-Apple Live Photos rely heavily on EXIF orientation metadata rather than storing images in an upright pixel orientation. When converting Live Photos into Android Motion Photos, this becomes problematic:
-
-- The output file is no longer a standard JPEG (it contains appended video data)
-- Some tools (including ExifTool) may:
-  - apply EXIF orientation to the pixel data
-  - then copy the same orientation metadata again
-  - resulting in **double-rotation** (180° flip)
-- Portrait images are especially affected, while landscape images often appear “correct” by coincidence
-
-As a result, metadata-based orientation handling becomes unreliable once files are converted into Motion Photos.
-
-
-#### The solution
-
-Instead of trusting metadata, apples2droids uses a **pixel-based approach**:
-
-1. All metadata is copied **except rotation-related tags**
-2. A machine learning model compares:
-   - the original image
-   - the final Motion Photo
-3. If a mismatch is detected:
-   - the **pixels themselves are rotated**
-   - EXIF Orientation is forcibly set to `1` (normal)
-4. The result is a Motion Photo that displays correctly on **all devices**, regardless of how they interpret metadata
-
-
-The model has been trained on thousands of real photos.
-
-Training scripts are provided if you wish to retrain the model on your own photo library. A preprocessing script is also included to downscale images for efficient training.
-
-
+The HEIC/JPEG decoder applies the source orientation while writing the still. If the app has
+to convert the still with FFmpeg instead, it can use the existing orientation model and a
+pixel-comparison fallback. Rotation happens before metadata and the video are attached.
 
 ## AI algorithm 2
 
@@ -135,25 +117,18 @@ This machine learning algorithm scans both the image and the video which are ide
   - The video-half of the Live Photo was split into ~7 screenshots, which was then compared against the image-half of the Live Photo.
 - The AI makes a judgement given the analysis of the 7 photos as to if it was correctly identified as a Live Photo duo.
 
-#### Inference process
+#### Reviewing pairs
 
-- If this option is toggled on, the AI scans the static image and 3-5 screenshots of the video. 
-  - A percentage judgement of each photo is made, with a final overall judgement.
-  - The specific setup is to reduce false-positives as much as possible
-- If the AI confirms they're the same, the photos are authorised to be combined and the code will continue to the next Live Photo
-- If the AI flags potential mis-identification, the user has two options depending on what they selected in the GUI:
-  - Pass all potential mis-identifications (<70%) to the output folder unchanged automatically, i.e. keep the original video and image.
-  - **Recommended**: Individually verify each potential mis-identification (40%-70%), and confirm if they should be combined or not (this is done at the end). An embedded viewer pops up with the opportunity to compare the image and video side-by-side.
-    - Most of these are actually duos, as most non-duos are filtered out at <40% confidence.
-    - In practice, photos with >60% confidence are likely Live Photo pairs. 
-- **NOTE**: With this enabled, all duos identified with <40% confidence are automatically passed unchanged, as there is a very high likelihood these duos were not originally Live Photos.
+By default one review window shows all candidate pairs in pages, with a still and sampled
+video frames on each row. Every merge checkbox starts checked. Uncheck the pairs to keep
+separate, then select **Apply choices**. Closing the window keeps the reviewed pairs separate.
 
+**Use AI Algorithm 2** adds a match score. With **Review every candidate pair before merging**
+turned off, confident matches (70% or higher) merge automatically and strong mismatches
+(below 40%) are copied separately. Choose whether to review the remaining pairs or keep them
+separate. Pairs that the model could not check follow the same setting as ambiguous pairs.
 
-**NOTE** False-positives are unlikely to occur, unless the photos+videos are very very blurry, have no colour, or actually look the exact same. AND they need to happen to have the same name by chance. 
-
-
-Training scripts are provided if you wish to retrain the model on your own photo library. A preprocessing script is also included to downscale images for efficient training.
-
+The app uses the included `.keras` files.
 
 ## Apple Format Help
 
@@ -165,19 +140,17 @@ Training scripts are provided if you wish to retrain the model on your own photo
 2017–present (Most Compatible)	        .jpg	          .mp4
 ```
 
-- These are the only format-types that are considered in this program. `.heic + .mp4` is never valid. 
-- Photos before Sept 2015 will not be considered (Live Photos introduced Sept 2015), and will simply be added to the output folder __unchanged__.
+Choose the still and video extensions that are present in your export. The app uses
+filenames and the selected formats to find candidates.
 
 
 ## Troubleshooting
 
 - If the GUI stalls during processing, check system memory and CPU usage (`htop`, `free -m`).  
   You may need to close other applications or reduce concurrency via `PER_WORKER_MEM_MB`.
-- If AI inference is not running, files exist:
-  - `ML_algorithm_1/relative_rotation_alignment_model.keras` (TensorFlow) (100% necessary for correctness)
-  - `ML_algorithm_2/live_photo_verifier_model.keras` (TensorFlow) (necessary for verifying image+video)
-
-
+- If AI inference is unavailable, check that the model files are present:
+  - `ML_algorithm_1/relative_rotation_alignment_model.keras`
+  - `ML_algorithm_2/live_photo_verifier_model.keras`
 
 ### Low-memory systems
 
@@ -190,10 +163,16 @@ export PER_WORKER_MEM_MB=900
 
 ## Performance & Stability Notes
 
-- The app automatically limits concurrency based on available system memory to avoid freezes.
-- Motion Photos are written atomically (`.jpg.part → .jpg`) to prevent corrupted outputs on crashes.
-- ffmpeg is run with conservative threading to reduce CPU and RAM spikes.
-- Orientation is handled using a pixel-based correction flow, then EXIF Orientation is forced to `1`
-  to ensure correct display across all devices.
+- The app limits parallel media workers based on available memory. Each Keras model is shared
+  across workers and receives batches of float32 inputs.
+- Verification samples video in one FFmpeg pass and holds the sampled frames in memory.
+- Files are staged before publication. If a merge fails, the app attempts to copy the originals
+  separately and reports any copy failures.
 
+Run the metadata, model, and review checks with FFmpeg and ExifTool on your PATH:
 
+```bash
+python -m unittest discover -s tests -v
+```
+
+The review check needs a Tk display. Run the checks on macOS to exercise Finder creation times.
