@@ -58,6 +58,7 @@ class TestReview(unittest.TestCase):
             for index in range(len(scores)):
                 Image.new("RGB", (96, 160), "orange").save(source / f"IMG_{index}.jpg")
                 shutil.copy(clip, source / f"IMG_{index}.mov")
+            (source / ".DS_Store").touch()
             shutil.copy(clip, source / "unpaired.mov")
             output = Path(directory) / "output"
             for index, name in enumerate(("IMG_7.jpg", "IMG_7.mov", "unpaired.mov")):

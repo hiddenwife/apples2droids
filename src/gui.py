@@ -282,7 +282,7 @@ class Apples2DroidsApp:
         groups = {}
         singles = []
         for path in sorted(source.rglob("*")):
-            if not path.is_file():
+            if path.name == ".DS_Store" or not path.is_file():
                 continue
             extension = path.suffix.lower()
             if extension not in img_exts and extension not in vid_exts:
