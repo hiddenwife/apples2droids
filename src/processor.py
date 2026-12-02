@@ -1,243 +1,203 @@
-"""
-Core processing logic: converting, transcoding, merging, and orientation correction.
-"""
+"""Convert media and publish completed outputs with the source dates."""
 
+import ctypes
+import json
+import os
 import shutil
 import subprocess
-import time
+import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from PIL import Image
+from PIL import Image, ImageOps
 
-from src.utils import run_silent
-from src.models import get_correction_rotation_class
-from src.verifier import verify_pair
-
-
-def convert_image(src: Path, dst: Path) -> bool:
-    """Convert image (e.g. HEIC) to JPEG. Falls back to ffmpeg if heif-convert is unavailable."""
-    if shutil.which("heif-convert"):
-        if run_silent(["heif-convert", str(src), str(dst)]):
-            return True
-    return run_silent(["ffmpeg", "-y", "-i", str(src), str(dst)])
+from src.models import get_correction_rotation_class, load_model_tf
 
 
-def probe_video_codec(path: Path):
-    try:
-        out = subprocess.check_output([
-            "ffprobe", "-v", "error", "-select_streams", "v:0",
-            "-show_entries", "stream=codec_name",
-            "-of", "default=noprint_wrappers=1:nokey=1", str(path)
-        ], stderr=subprocess.DEVNULL)
-        codec = out.decode().strip().splitlines()[0] if out else None
-        return codec
-    except Exception:
-        return None
+class _AttrList(ctypes.Structure):
+    _fields_ = [
+        ("bitmapcount", ctypes.c_uint16), ("reserved", ctypes.c_uint16),
+        ("commonattr", ctypes.c_uint32), ("volattr", ctypes.c_uint32),
+        ("dirattr", ctypes.c_uint32), ("fileattr", ctypes.c_uint32),
+        ("forkattr", ctypes.c_uint32),
+    ]
 
 
-def transcode_or_copy_video(src: Path, dst: Path, logger) -> bool:
-    codec = probe_video_codec(src)
-    if codec == "h264":
-        logger(f"   Video codec h264 detected - remuxing (fast)")
-        return run_silent(["ffmpeg", "-y", "-i", str(src), "-c:v", "copy", "-an", str(dst)])
-
-    logger("   Transcoding video (may take a moment)")
-    return run_silent([
-        "ffmpeg", "-y", "-i", str(src),
-        "-c:v", "libx264", "-preset", "ultrafast",
-        "-pix_fmt", "yuv420p", "-an", "-threads", "1", str(dst)
-    ])
+class _Timespec(ctypes.Structure):
+    _fields_ = [("seconds", ctypes.c_long), ("nanoseconds", ctypes.c_long)]
 
 
-def rotate_pixels_in_place(filepath, rotation_class, logger) -> bool:
-    """
-    Rotate image pixels in-place and reset EXIF orientation to 1.
-    rotation_class: 1=90° CCW, 2=180°, 3=270° CCW
-    """
-    if rotation_class == 0:
-        return True
+if sys.platform == "darwin":
+    _libc = ctypes.CDLL(None, use_errno=True)
+    _setattrlist = _libc.setattrlist
+    _setattrlist.argtypes = [
+        ctypes.c_char_p, ctypes.POINTER(_AttrList), ctypes.POINTER(_Timespec),
+        ctypes.c_size_t, ctypes.c_ulong,
+    ]
+    _rename_exclusive = _libc.renamex_np
+    _rename_exclusive.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
 
-    angle_map = {1: 90, 2: 180, 3: 270}
-    angle = angle_map.get(rotation_class)
-    if angle is None:
-        return False
 
-    try:
-        with Image.open(filepath) as img:
-            img = img.convert("RGB")
-            img = img.rotate(angle, expand=True)
-            img.save(filepath, "JPEG", quality=95, subsampling=0)
+def _birthtime_ns(stat):
+    # Python 3.12+ exposes the full precision of the native timestamp.
+    birthtime = getattr(stat, "st_birthtime_ns", None)
+    return birthtime if birthtime is not None else round(stat.st_birthtime * 1_000_000_000)
 
-        # Force EXIF orientation to 1 (upright) after pixel rotation
-        run_silent([
-            "exiftool", "-overwrite_original",
-            "-Orientation=1",
-            "-IFD0:Orientation=1",
-            "-EXIF:Orientation=1",
-            filepath
-        ])
 
-        logger(f"   ✓ Pixels rotated {angle}° and Orientation reset to 1")
-        return True
-    except Exception as e:
-        logger(f"   ⚠ Pixel rotation failed: {e}")
-        return False
+def _verify_birthtime(path, source):
+    if _birthtime_ns(path.stat()) != _birthtime_ns(source):
+        raise OSError(f"Destination did not retain Date Created for {path.name}")
+
+
+def preserve_file_times(source, destination):
+    """Restore filesystem times after all writes, including Finder Date Created."""
+    os.utime(destination, ns=(source.st_atime_ns, source.st_mtime_ns))
+    if sys.platform == "darwin":
+        if _birthtime_ns(destination.stat()) == _birthtime_ns(source):
+            return
+        attributes = _AttrList(5, 0, 0x00000200)  # ATTR_CMN_CRTIME
+        timestamp = _Timespec(*divmod(_birthtime_ns(source), 1_000_000_000))
+        if _setattrlist(os.fsencode(destination), ctypes.byref(attributes),
+                        ctypes.byref(timestamp), ctypes.sizeof(timestamp), 0):
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error), destination)
+        _verify_birthtime(destination, source)
+
+
+def publish_media(staged, target, source_stat):
+    """Publish an already complete file without replacing a prior output."""
+    index = 0
+    while True:
+        candidate = target if index == 0 else target.with_stem(f"{target.stem}_{index}")
+        try:
+            if sys.platform == "darwin":
+                # RENAME_EXCL works on macOS volumes that lack hard links.
+                if _rename_exclusive(os.fsencode(staged), os.fsencode(candidate), 0x00000004):
+                    error = ctypes.get_errno()
+                    raise OSError(error, os.strerror(error), candidate)
+            elif sys.platform == "win32":
+                staged.rename(candidate)  # Windows rename fails if the target exists.
+            else:
+                os.link(staged, candidate)
+        except FileExistsError:
+            index += 1
+            continue
+        if sys.platform == "darwin":
+            try:
+                _verify_birthtime(candidate, source_stat)
+            except OSError:
+                candidate.unlink()
+                raise
+        return candidate
 
 
 def copy_unchanged(src: Path, dst: Path, logger):
     try:
-        shutil.copy2(src, dst)
-        logger(f"Copied: {src.name}")
-    except Exception as e:
-        logger(f"Copy Fail: {src.name}")
-
-
-def process_live_pair(
-    img_path: Path,
-    vid_path: Path,
-    out_dir: Path,
-    logger,
-    ai2_enabled=False,
-    ai2_auto_pass=True,
-    app=None
-):
-    """
-    Two-stage processing pipeline:
-    1. Convert → transcode → merge → copy metadata (via exiftool)
-    2. AI orientation check → fix pixels if mismatched
-    """
-    tmp_jpg = out_dir / (img_path.stem + ".tmp.jpg")
-    tmp_mp4 = out_dir / (img_path.stem + ".tmp.mp4")
-    final_path = out_dir / (img_path.stem + ".jpg")
-
-    try:
-        # ========== AI ALGORITHM 2: Pair Verification ==========
-        if ai2_enabled:
-            try:
-                logger("   Verifying still/video match (AI-2)...")
-                status, confidence = verify_pair(str(img_path), str(vid_path), logger)
-
-                if status == "verifier_unavailable":
-                    logger("   Verifier model not loaded — skipping AI-2 pre-check.")
-
-                elif status == "mismatch":
-                    logger(f"   ⚠ MISMATCH DETECTED (<40%): {img_path.name} + {vid_path.name}")
-                    logger(f"   ⚠ NOT merging these files (strong semantic mismatch)")
-                    tgt_img = out_dir / img_path.name
-                    tgt_vid = out_dir / vid_path.name
-                    if tgt_img.exists():
-                        tgt_img = out_dir / f"{img_path.stem}_{int(time.time())}{img_path.suffix}"
-                    if tgt_vid.exists():
-                        tgt_vid = out_dir / f"{vid_path.stem}_{int(time.time())}{vid_path.suffix}"
-                    try:
-                        shutil.copy2(img_path, tgt_img)
-                        shutil.copy2(vid_path, tgt_vid)
-                        logger(f"   ✓ Files copied unchanged to output.")
-                    except Exception as e:
-                        logger(f"   Copy failed: {e}")
-                    return
-
-                elif status == "uncertain":
-                    logger(f"   ⚠ UNCERTAIN (40-70%): {img_path.name} + {vid_path.name}")
-                    if ai2_auto_pass:
-                        logger(f"   ⚠ Auto-skip: not merging due to ambiguity")
-                        tgt_img = out_dir / img_path.name
-                        tgt_vid = out_dir / vid_path.name
-                        if tgt_img.exists():
-                            tgt_img = out_dir / f"{img_path.stem}_{int(time.time())}{img_path.suffix}"
-                        if tgt_vid.exists():
-                            tgt_vid = out_dir / f"{vid_path.stem}_{int(time.time())}{vid_path.suffix}"
-                        try:
-                            shutil.copy2(img_path, tgt_img)
-                            shutil.copy2(vid_path, tgt_vid)
-                            logger(f"   ✓ Files copied unchanged to output.")
-                        except Exception as e:
-                            logger(f"   Copy failed: {e}")
-                        return
-                    else:
-                        if app is not None:
-                            app.misidentified.append((img_path, vid_path))
-                            logger(f"   ✓ Registered for manual verification (will prompt at end)")
-                        else:
-                            logger("   Manual verification requested but app context missing — skipping pair")
-                        return
-
-                else:
-                    # Confident match (≥70%)
-                    logger(f"   AI-2 match confidence: {confidence:.1%}")
-                    logger(f"   ✓ CONFIDENT MATCH (≥70%): {img_path.name} + {vid_path.name} - proceeding.")
-
-            except Exception as e:
-                logger(f"   Verifier check failed: {e} — continuing")
-
-        # ========== STAGE 1: Convert, Merge, Metadata ==========
-
-        if not convert_image(img_path, tmp_jpg):
-            logger(f"Conversion failed: {img_path.name}")
-            return
-
-        if not transcode_or_copy_video(vid_path, tmp_mp4, logger):
-            logger(f"Video processing failed: {vid_path.name}")
-            return
-
-        # Merge image + video bytes into a .part file (atomic write)
-        final_tmp = out_dir / (img_path.stem + ".jpg.part")
-        with open(final_tmp, "wb") as f:
-            with open(tmp_jpg, "rb") as j:
-                shutil.copyfileobj(j, f)
-            with open(tmp_mp4, "rb") as m:
-                shutil.copyfileobj(m, f)
-
-        # Copy metadata from original image via exiftool
-        video_offset = final_tmp.stat().st_size - tmp_mp4.stat().st_size
-        logger(f"   Copying metadata from original...")
-        run_silent([
-            "exiftool", "-overwrite_original",
-            "-TagsFromFile", str(img_path),
-            "-all:all",
-            "--Orientation",
-            "--Rotation",
-            "--RotationMatrix",
-            "--IFD0:Orientation",
-            "--EXIF:Orientation",
-            "-Orientation=1",
-            f"-XMP-GCamera:MicroVideoOffset={video_offset}",
-            str(final_tmp)
-        ])
-
-        # Atomic rename to final output path
-        try:
-            if final_path.exists():
-                timestamp = int(time.time())
-                final_path = out_dir / f"{img_path.stem}_{timestamp}.jpg"
-            final_tmp.rename(final_path)
-            logger(f"Saved (stage 1): {final_path.name}")
-        except Exception as e:
-            logger(f"Rename failed: {e}")
-            return
-
-        # ========== STAGE 2: AI Orientation Verification & Fix ==========
-
-        time.sleep(0.1)  # Allow filesystem to flush
-
-        logger(f"   AI checking orientation...")
-        try:
-            rotation_class = get_correction_rotation_class(str(img_path), str(final_path))
-            logger(f"   AI detected rotation class: {rotation_class}")
-
-            if rotation_class != 0:
-                logger(f"   ⚠ Orientation mismatch detected - fixing (PIXELS)...")
-                rotate_pixels_in_place(final_path, rotation_class, logger)
+        source_stat = src.stat()
+        with TemporaryDirectory(dir=dst.parent) as directory:
+            staged = Path(directory) / dst.name
+            if sys.platform == "darwin":
+                # Native cp preserves extended attributes and resource forks.
+                subprocess.run(["/bin/cp", "-p", src, staged], check=True, capture_output=True, text=True)
             else:
-                logger(f"   ✓ Orientation correct")
+                shutil.copy2(src, staged)
+            preserve_file_times(source_stat, staged)
+            final = publish_media(staged, dst, source_stat)
+        logger(f"Copied: {final.name}")
+        return True
+    except (OSError, subprocess.CalledProcessError) as error:
+        logger(f"Copy failed for {src.name}: {getattr(error, 'stderr', None) or error}")
+        return False
 
-        except Exception as e:
-            logger(f"   AI verification failed: {e} - leaving as-is")
 
-    except Exception as e:
-        logger(f"Error {img_path.name}: {e}")
-    finally:
-        if tmp_jpg.exists():
-            tmp_jpg.unlink()
-        if tmp_mp4.exists():
-            tmp_mp4.unlink()
+def convert_image(src, dst, logger):
+    """Use the image decoder's orientation and only infer it on fallback."""
+    try:
+        with Image.open(src) as image:
+            photo = ImageOps.exif_transpose(image)
+            save_as_jpeg(photo, dst)
+        return
+    except (OSError, ValueError):
+        subprocess.run([
+            "ffmpeg", "-nostdin", "-y", "-v", "error", "-threads", "1", "-i", src,
+            "-frames:v", "1", "-threads", "1", dst,
+        ], check=True, capture_output=True, text=True)
+
+    # A fallback decoder can interpret the source orientation differently.
+    load_model_tf(logger)
+    try:
+        rotation = get_correction_rotation_class(src, dst, logger)
+    except (OSError, ValueError) as error:
+        logger(f"Could not compare orientations for {src.name}: {error}")
+        return
+    if rotation:
+        with Image.open(dst) as image:
+            corrected = image.rotate(rotation * 90, expand=True)
+        save_as_jpeg(corrected, dst)
+
+
+def save_as_jpeg(image, destination):
+    # Retain the source profile when it describes the encoded RGB pixels.
+    profile = image.info.get("icc_profile") if image.mode == "RGB" else None
+    image.convert("RGB").save(destination, "JPEG", quality=95, subsampling=0, icc_profile=profile)
+
+
+def transcode_or_copy_video(src, dst):
+    probe = subprocess.run([
+        "ffprobe", "-v", "error", "-show_entries", "stream=codec_type,codec_name",
+        "-of", "json", src,
+    ], check=True, capture_output=True)
+    codecs = {}
+    for stream in json.loads(probe.stdout)["streams"]:
+        codecs.setdefault(stream.get("codec_type"), stream.get("codec_name"))
+    video_args = ["-c:v", "copy"] if codecs.get("video") == "h264" else [
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-threads", "1",
+    ]
+    subprocess.run([
+        "ffmpeg", "-nostdin", "-y", "-v", "error", "-threads", "1", "-i", src,
+        "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "0", *video_args,
+        "-c:a", "copy" if codecs.get("audio") == "aac" else "aac",
+        "-movflags", "+faststart+use_metadata_tags", dst,
+    ], check=True, capture_output=True, text=True)
+
+
+def write_motion_metadata(source, jpeg, video_length):
+    # MicroVideoOffset is measured back from EOF. Both the legacy and current
+    # Google tags refer to the same bytes, added after ExifTool exits.
+    directory = (
+        "[{Item={Mime=image/jpeg,Semantic=Primary,Length=0,Padding=0}},"
+        f"{{Item={{Mime=video/mp4,Semantic=MotionPhoto,Length={video_length}}}}}]"
+    )
+    subprocess.run([
+        "exiftool", "-overwrite_original", "-TagsFromFile", source, "-all:all",
+        "--Orientation", "--Rotation", "--RotationMatrix", "--ICC_Profile",
+        "--ExifImageWidth", "--ExifImageHeight", "--ThumbnailImage", "--PreviewImage",
+        "--XMP-GCamera:all", "--XMP-GContainer:all",
+        "-IFD0:Orientation#=1", "-XMP-GCamera:MicroVideo=1",
+        "-XMP-GCamera:MicroVideoVersion=1", f"-XMP-GCamera:MicroVideoOffset={video_length}",
+        "-XMP-GCamera:MicroVideoPresentationTimestampUs=-1",
+        "-XMP-GCamera:MotionPhoto=1", "-XMP-GCamera:MotionPhotoVersion=1",
+        "-XMP-GCamera:MotionPhotoPresentationTimestampUs=-1",
+        f"-XMP-GContainer:ContainerDirectory={directory}", jpeg,
+    ], check=True, capture_output=True, text=True)
+
+
+def process_live_pair(img_path: Path, vid_path: Path, out_dir: Path, logger):
+    try:
+        source_stat = img_path.stat()
+        with TemporaryDirectory(dir=out_dir) as directory:
+            jpeg = Path(directory) / "motion.jpg"
+            video = Path(directory) / "motion.mp4"
+            convert_image(img_path, jpeg, logger)
+            transcode_or_copy_video(vid_path, video)
+            write_motion_metadata(img_path, jpeg, video.stat().st_size)
+            with jpeg.open("ab") as output, video.open("rb") as clip:
+                shutil.copyfileobj(clip, output, 1024 * 1024)
+
+            preserve_file_times(source_stat, jpeg)
+            final = publish_media(jpeg, out_dir / img_path.with_suffix(".jpg").name, source_stat)
+        logger(f"Saved: {final.name}")
+        return True
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+        logger(f"Merge failed for {img_path.name}: {getattr(error, 'stderr', None) or error}")
+        return False

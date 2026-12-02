@@ -41,8 +41,8 @@ def safe_worker_count(max_hint: int, per_worker_mb: int = DEFAULT_PER_WORKER_MEM
     env = os.getenv('PER_WORKER_MEM_MB')
     if env:
         try:
-            per_worker_mb = int(env)
-        except Exception:
+            per_worker_mb = max(1, int(env))
+        except ValueError:
             pass
 
     avail = get_available_memory_mb()

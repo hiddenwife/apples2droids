@@ -3,5 +3,4 @@ pillow-heif
 numpy
 psutil
 tensorflow
-torch
-torchvision
+numba
